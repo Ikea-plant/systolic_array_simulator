@@ -22,15 +22,25 @@ inline const char* to_string(DataflowMode mode) {
     return "Unknown";
 }
 
+inline const char* to_short_tag(DataflowMode mode) {
+    switch (mode) {
+        case DataflowMode::WeightStationary:
+            return "ws";
+        case DataflowMode::OutputStationary:
+            return "os";
+    }
+    return "unk";
+}
+
 struct HardwareConfig {
     int array_rows = 16;
     int array_cols = 16;
     double freq_ghz = 1.0;
-    double dram_bw_gbps = 67.0;     // Off-chip DRAM bandwidth (GB/s)
-    double sram_bw_gbps = 256.0;    // On-chip SRAM scratchpad bandwidth (GB/s)
+    double dram_bw_gbps = 67.0;
+    double sram_bw_gbps = 256.0;
     size_t sram_bytes = 256 * 1024;
-    size_t elem_bytes = 2;          // FP16 / BF16 input/weight/output bytes
-    size_t psum_bytes = 4;          // FP32 partial-sum / accumulator bytes
+    size_t elem_bytes = 2;
+    size_t psum_bytes = 4;
     bool double_buffer = true;
     DataflowMode dataflow = DataflowMode::WeightStationary;
 };
@@ -57,6 +67,41 @@ struct SimStats {
     uint64_t psum_sram_write_bytes = 0;
     uint64_t psum_sram_read_bytes = 0;
 };
+
+struct RooflineMetrics {
+    double peak_gflops = 0.0;
+    double arithmetic_intensity = 0.0;
+    double ridge_point = 0.0;
+    double roofline_attainable_gflops = 0.0;
+    double achieved_gflops = 0.0;
+    std::string bound;
+};
+
+inline RooflineMetrics compute_roofline(const HardwareConfig& cfg, const SimStats& s) {
+    RooflineMetrics rm;
+    const double macs_per_cycle = static_cast<double>(cfg.array_rows) * cfg.array_cols;
+    rm.peak_gflops = 2.0 * macs_per_cycle * cfg.freq_ghz;
+
+    const double total_flops = 2.0 * static_cast<double>(s.active_macs);
+    const double total_dram_bytes =
+        static_cast<double>(std::max<uint64_t>(1ULL, s.dram_read_bytes + s.dram_write_bytes));
+    rm.arithmetic_intensity = total_flops / total_dram_bytes;
+
+    const double safe_bw = std::max(1e-9, cfg.dram_bw_gbps);
+    rm.ridge_point = rm.peak_gflops / safe_bw;
+    rm.roofline_attainable_gflops =
+        std::min(rm.peak_gflops, rm.arithmetic_intensity * cfg.dram_bw_gbps);
+
+    const double elapsed_seconds =
+        (s.total_cycles > 0 && cfg.freq_ghz > 0.0)
+            ? (static_cast<double>(s.total_cycles) / (cfg.freq_ghz * 1e9))
+            : 0.0;
+    rm.achieved_gflops =
+        (elapsed_seconds > 0.0) ? ((total_flops / 1e9) / elapsed_seconds) : 0.0;
+
+    rm.bound = (rm.arithmetic_intensity < rm.ridge_point) ? "memory-bound" : "compute-bound";
+    return rm;
+}
 
 class SystolicSimulator {
 public:
@@ -197,7 +242,6 @@ public:
                     uint64_t total_wait_before_compute =
                         (compute_start > compute_cursor) ? (compute_start - compute_cursor) : 0;
 
-                    // Attribute pre-compute stalls to whichever resource finished later
                     if (total_wait_before_compute > 0) {
                         if (dma_done >= sram_load_done) {
                             stats.dram_stall_cycles += total_wait_before_compute;
@@ -206,7 +250,6 @@ public:
                         }
                     }
 
-                    // Also count post-compute PSUM SRAM write-back if it extends past compute_end
                     if (sram_store_done > compute_end) {
                         stats.sram_psum_stall_cycles += (sram_store_done - compute_end);
                     }
@@ -233,6 +276,7 @@ struct CliOptions {
     HardwareConfig cfg;
     LayerShape layer;
     bool compare_dataflows = false;
+    bool csv = false;
 };
 
 void print_usage() {
@@ -247,7 +291,8 @@ void print_usage() {
         << "  --m <N>              Matrix M dimension (default: 128)\n"
         << "  --k <N>              Matrix K dimension (default: 4096)\n"
         << "  --n <N>              Matrix N dimension (default: 4096)\n"
-        << "  --no-db              Disable double-buffering overlap\n";
+        << "  --no-db              Disable double-buffering overlap\n"
+        << "  --csv                Output metrics as CSV (with header)\n";
 }
 
 bool parse_args(int argc, char** argv, CliOptions& opts) {
@@ -308,6 +353,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.layer.N = std::max(1, std::atoi(v));
         } else if (arg == "--no-db") {
             opts.cfg.double_buffer = false;
+        } else if (arg == "--csv") {
+            opts.csv = true;
         } else {
             std::cerr << "Unknown flag: " << arg << "\n";
             print_usage();
@@ -317,9 +364,44 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
     return true;
 }
 
+void print_csv_header() {
+    std::cout
+        << "dataflow,M,K,N,sram_kb,dram_bw_gbps,sram_bw_gbps,freq_ghz,double_buffer,"
+        << "total_cycles,compute_cycles,dram_stall_cycles,sram_psum_stall_cycles,"
+        << "sram_psum_transfer_cycles,mac_util_pct,arithmetic_intensity,ridge_point,"
+        << "peak_gflops,roofline_attainable_gflops,achieved_gflops,bound,"
+        << "psum_stationary_pe_steps,psum_sram_writes,psum_sram_reads,"
+        << "psum_sram_write_bytes,psum_sram_read_bytes\n";
+}
+
+void print_csv_row(const HardwareConfig& cfg, const LayerShape& layer, const SimStats& s) {
+    const RooflineMetrics rm = compute_roofline(cfg, s);
+    const double peak_macs = static_cast<double>(s.total_cycles) * cfg.array_rows * cfg.array_cols;
+    const double util =
+        (peak_macs > 0.0) ? (100.0 * static_cast<double>(s.active_macs) / peak_macs) : 0.0;
+
+    std::cout << to_short_tag(cfg.dataflow) << ","
+              << layer.M << "," << layer.K << "," << layer.N << ","
+              << (cfg.sram_bytes / 1024) << ","
+              << cfg.dram_bw_gbps << "," << cfg.sram_bw_gbps << "," << cfg.freq_ghz << ","
+              << (cfg.double_buffer ? 1 : 0) << ","
+              << s.total_cycles << "," << s.compute_cycles << ","
+              << s.dram_stall_cycles << "," << s.sram_psum_stall_cycles << ","
+              << s.sram_psum_transfer_cycles << ","
+              << std::fixed << std::setprecision(4) << util << ","
+              << rm.arithmetic_intensity << "," << rm.ridge_point << ","
+              << rm.peak_gflops << "," << rm.roofline_attainable_gflops << ","
+              << rm.achieved_gflops << "," << rm.bound << ","
+              << s.psum_stationary_pe_steps << "," << s.psum_sram_writes << ","
+              << s.psum_sram_reads << "," << s.psum_sram_write_bytes << ","
+              << s.psum_sram_read_bytes << "\n";
+}
+
 void print_report(const HardwareConfig& cfg, const LayerShape& layer, const SimStats& s) {
-    double peak_macs = static_cast<double>(s.total_cycles) * cfg.array_rows * cfg.array_cols;
-    double util = (peak_macs > 0.0) ? (100.0 * static_cast<double>(s.active_macs) / peak_macs) : 0.0;
+    const RooflineMetrics rm = compute_roofline(cfg, s);
+    const double peak_macs = static_cast<double>(s.total_cycles) * cfg.array_rows * cfg.array_cols;
+    const double util =
+        (peak_macs > 0.0) ? (100.0 * static_cast<double>(s.active_macs) / peak_macs) : 0.0;
 
     std::cout << "=== " << to_string(cfg.dataflow)
               << " | Layer (" << layer.M << "x" << layer.K << "x" << layer.N << ") ===\n"
@@ -329,6 +411,11 @@ void print_report(const HardwareConfig& cfg, const LayerShape& layer, const SimS
               << "  SRAM PSUM xfer cycles    : " << s.sram_psum_transfer_cycles << "\n"
               << "  SRAM PSUM stall cycles   : " << s.sram_psum_stall_cycles << "\n"
               << "  MAC utilization          : " << std::fixed << std::setprecision(2) << util << "%\n"
+              << "  Arithmetic Intensity     : " << rm.arithmetic_intensity << " FLOPs/Byte\n"
+              << "  Roofline Ridge Point     : " << rm.ridge_point << " FLOPs/Byte\n"
+              << "  Roofline Bound           : " << rm.bound << "\n"
+              << "  Achieved / Attainable    : " << rm.achieved_gflops << " / "
+              << rm.roofline_attainable_gflops << " GFLOP/s (Peak: " << rm.peak_gflops << ")\n"
               << "  PE stationary PSUM ops   : " << s.psum_stationary_pe_steps << "\n"
               << "  SRAM PSUM writes (ops)   : " << s.psum_sram_writes
               << " (" << s.psum_sram_write_bytes << " bytes)\n"
@@ -342,18 +429,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (opts.csv) {
+        print_csv_header();
+    }
+
     if (opts.compare_dataflows) {
         for (DataflowMode mode : {DataflowMode::WeightStationary, DataflowMode::OutputStationary}) {
             HardwareConfig c = opts.cfg;
             c.dataflow = mode;
             SystolicSimulator sim(c);
             SimStats s = sim.run(opts.layer);
-            print_report(c, opts.layer, s);
+            if (opts.csv) {
+                print_csv_row(c, opts.layer, s);
+            } else {
+                print_report(c, opts.layer, s);
+            }
         }
     } else {
         SystolicSimulator sim(opts.cfg);
         SimStats s = sim.run(opts.layer);
-        print_report(opts.cfg, opts.layer, s);
+        if (opts.csv) {
+            print_csv_row(opts.cfg, opts.layer, s);
+        } else {
+            print_report(opts.cfg, opts.layer, s);
+        }
     }
 
     return 0;
