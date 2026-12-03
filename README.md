@@ -1,19 +1,17 @@
-# Systolic Array Performance Simulator (C++20)
+# C++20 Systolic Array Performance Simulator
 
-A cycle-approximate C++20 performance model for a configurable $R \times C$ systolic matrix-multiplication accelerator. It models tile partitioning, on-chip scratchpad capacity, off-chip DRAM bandwidth vs. on-chip SRAM bandwidth, double-buffering overlap, partial-sum (`PSUM`) traffic across `Weight-Stationary` and `Output-Stationary` dataflows, Roofline bounds, and CSV telemetry export.
+A lightweight C++20 cycle-approximate simulator for evaluating matrix-multiplication (`M x K x N`) execution on a configurable $R \times C$ systolic array. It models tile sizing (`tm`, `tn`, `tk`), double-buffering overlap, off-chip DRAM bandwidth vs. on-chip SRAM scratchpad bandwidth, partial-sum (`PSUM`) movement across `Weight-Stationary` and `Output-Stationary` dataflows, Roofline classification, and CSV telemetry output.
+
+## Repository Layout
+
+* `systolic_sim.hpp` — Core configuration structs, `SystolicSimulator`, and `compute_roofline`
+* `systolic_sim.cpp` — CLI flag parser, text/CSV report formatting, and entry point
+* `test_systolic_sim.cpp` — Unit tests covering Roofline bounds, double-buffering, SRAM `PSUM` traffic, and ridge-point math
+* `Makefile` — Build and test targets for `clang++` on macOS/Linux
 
 ## Build & Run
 
 ```bash
-# Build simulator
-clang++ -std=c++20 -O3 -Wall -Wextra systolic_sim.cpp -o systolic_sim
-
-# Build and run unit tests
-clang++ -std=c++20 -O2 -Wall -Wextra test_systolic_sim.cpp -o test_systolic_sim
-./test_systolic_sim
-
-# Compare Weight-Stationary vs. Output-Stationary on a K-split shape
-./systolic_sim --compare-dataflow --sram-kb 64 --sram-bw-gbps 256 --m 64 --k 4096 --n 64
-
-# Export CSV rows for parameter sweeps
-./systolic_sim --csv --m 128 --k 4096 --n 4096 --dataflow ws > results.csv
+make            # Build ./systolic_sim (-std=c++20 -O3)
+make test       # Build and run ./test_systolic_sim
+make clean      # Remove build artifacts and results.csv
